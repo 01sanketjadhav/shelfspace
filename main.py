@@ -1,5 +1,7 @@
-﻿import os
+﻿import logging
+import os
 import threading
+import time
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -20,6 +22,12 @@ from sqlite_store import (
     SqliteLoanRepository,
 )
 from store import BookRepository, CopyRepository, LoanRepository
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("shelfspace")
 
 
 def create_app(use_sqlite: bool | None = None, db_path: str | None = None) -> FastAPI:
@@ -56,6 +64,26 @@ def create_app(use_sqlite: bool | None = None, db_path: str | None = None) -> Fa
         isbn: str
         borrower_name: str
 
+    class BookImportItem(BaseModel):
+        title: str
+        author: str
+        isbn: str
+        copies: int = 1
+
+    @application.middleware("http")
+    async def structured_request_logger(request: Request, call_next):
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.info(
+            "method=%s path=%s status=%s duration_ms=%.2f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+        return response
+
     @application.exception_handler(NoCopyAvailableError)
     async def no_copy_available_handler(request: Request, exc: NoCopyAvailableError):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
@@ -85,6 +113,36 @@ def create_app(use_sqlite: bool | None = None, db_path: str | None = None) -> Fa
         search_cache.put(cache_key, results)
         return results
 
+    @application.post("/books/import", status_code=201)
+    def import_books(books: list[BookImportItem]):
+        tx_context = db.immediate_transaction() if db is not None else memory_lock
+        added = 0
+        skipped_duplicates = 0
+
+        with tx_context:
+            seen_isbns = {existing.isbn for existing in book_repo.list()}
+            for item in books:
+                if item.isbn in seen_isbns:
+                    skipped_duplicates += 1
+                    continue
+                seen_isbns.add(item.isbn)
+                service.add_book(
+                    title=item.title,
+                    author=item.author,
+                    isbn=item.isbn,
+                    copies=item.copies,
+                )
+                added += 1
+
+        if added > 0:
+            search_cache.invalidate()
+
+        return {
+            "total_received": len(books),
+            "added": added,
+            "skipped_duplicates": skipped_duplicates,
+        }
+
     @application.post("/checkout", status_code=201)
     def checkout_book(payload: CheckoutRequest):
         tx_context = db.immediate_transaction() if db is not None else memory_lock
@@ -111,6 +169,27 @@ def create_app(use_sqlite: bool | None = None, db_path: str | None = None) -> Fa
             "storage_backend": "sqlite" if use_sqlite else "in_memory",
             "search_cache": search_cache.stats(),
         }
+
+    @application.get("/health")
+    def health_check():
+        db_ok = True
+        if db is not None:
+            try:
+                with db._lock:
+                    db._conn.execute("SELECT 1").fetchone()
+            except Exception:
+                db_ok = False
+
+        status_code = 200 if db_ok else 503
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "status": "healthy" if db_ok else "unhealthy",
+                "database": "reachable" if db_ok else "unreachable",
+                "storage_backend": "sqlite" if use_sqlite else "in_memory",
+                "cache_size": search_cache.stats()["current_size"],
+            },
+        )
 
     return application
 

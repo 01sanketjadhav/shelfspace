@@ -23,4 +23,3 @@ A layered Python & FastAPI backend service for library catalog browsing, relevan
 uvicorn main:app --reload
 
 # Run the full test suite (15 unit, integration & concurrency tests)
-pytest -v
